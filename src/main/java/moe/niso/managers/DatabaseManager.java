@@ -10,6 +10,11 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 
 public class DatabaseManager {
+    /** How long to wait for the database at start before giving up. */
+    private static final long WAIT_MS = 120_000;
+    /** How long each try may take, and the pause between tries. */
+    private static final long RETRY_MS = 3_000;
+
     private final NisoPlugin plugin = NisoPlugin.getInstance();
     private HikariDataSource dataSource;
 
@@ -46,14 +51,16 @@ public class DatabaseManager {
             // Shows up in pg_stat_activity, so the server can tell these connections apart
             config.addDataSourceProperty("ApplicationName", "NisoPlugin");
 
+            // Don't fail while making the pool when the database isn't up yet: waitForDatabase() waits for it
+            config.setInitializationFailTimeout(-1);
+            config.setConnectionTimeout(RETRY_MS);
+
             // Initialize the connection pool
             dataSource = new HikariDataSource(config);
 
-            // Try getting a connection to verify that the pool is set up correctly
-            try (Connection ignored = dataSource.getConnection()) {
+            if (waitForDatabase()) {
                 plugin.getLogger().info(plugin.logPrefixDatabase + "PostgreSQL pool initialized successfully!");
-            } catch (SQLException e) {
-                plugin.getLogger().severe(plugin.logPrefixDatabase + "Error establishing connection to PostgreSQL: " + e.getMessage());
+            } else {
                 plugin.getLogger().severe(plugin.logPrefixDatabase + "Disabling plugin...");
                 Bukkit.getPluginManager().disablePlugin(plugin);
             }
@@ -61,6 +68,34 @@ public class DatabaseManager {
             plugin.getLogger().severe(plugin.logPrefixDatabase + "Error initializing PostgreSQL pool: " + e.getMessage());
             plugin.getLogger().severe(plugin.logPrefixDatabase + "Disabling plugin...");
             Bukkit.getPluginManager().disablePlugin(plugin);
+        }
+    }
+
+    /**
+     * Gets a connection, trying again until WAIT_MS has passed. When the server and the database start together (after
+     * a power cut, say), the database can still be starting when the plugin is enabled; giving up at once would leave
+     * the plugin disabled until the next restart.
+     *
+     * @return whether the database answered in time
+     */
+    private boolean waitForDatabase() {
+        final long deadline = System.currentTimeMillis() + WAIT_MS;
+        while (true) {
+            try (Connection ignored = dataSource.getConnection()) {
+                return true;
+            } catch (SQLException e) {
+                if (System.currentTimeMillis() >= deadline) {
+                    plugin.getLogger().severe(plugin.logPrefixDatabase + "Error establishing connection to PostgreSQL: " + e.getMessage());
+                    return false;
+                }
+                plugin.getLogger().warning(plugin.logPrefixDatabase + "PostgreSQL isn't ready yet (" + e.getMessage() + "), trying again...");
+            }
+            try {
+                Thread.sleep(RETRY_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
         }
     }
 
